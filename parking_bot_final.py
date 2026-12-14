@@ -771,9 +771,19 @@ def away_text_for_user(user_id: str) -> Optional[str]:
     clear_expired_away_dates()
     if user_id == RANDY_ID:
         plan = read_m1()
-        if plan.get("end") and plan["end"] >= local_now().date().isoformat():
-            return f"Away dates set: {plan['start']} to {plan['end']} · Synced with Check In"
-        return None
+        today = local_now().date().isoformat()
+        lines = []
+        if plan.get("end") and plan["end"] >= today:
+            value = plan["start"]
+            if plan["end"] != value:
+                value += " to " + plan["end"]
+            lines.append("*Vacation*  ·  " + value)
+        dates = sorted({d for d in remote_days(plan) if d >= today})
+        if dates:
+            lines.append("*Working remotely*  ·  " + ", ".join(dates))
+        if not lines:
+            return None
+        return "*Away dates set*  ·  Synced with Check In\n" + "\n".join(lines)
 
     with closing(get_db()) as conn:
         row = conn.execute(
@@ -836,12 +846,14 @@ def parking_home_blocks(user_id: str) -> list:
         away_text = away_text_for_user(user_id)
 
         if away_text:
-            blocks.append(
-                {
-                    "type": "section",
-                    "text": {"type": "mrkdwn", "text": f":calendar: {away_text}"},
-                }
-            )
+            remaining = ":calendar: " + away_text
+            while len(remaining) > 2900:
+                split = remaining.rfind(", ", 0, 2900)
+                if split < 0:
+                    split = 2898
+                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": remaining[:split]}})
+                remaining = remaining[split:].lstrip(", ")
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": remaining}})
             blocks.append({"type": "divider"})
 
     # Put the status dot first so all dots share the exact same vertical line,
@@ -1410,8 +1422,14 @@ api = FastAPI(title="Parking Bot", lifespan=lifespan)
 # -----------------------------
 # Routes
 # -----------------------------
+def remote_days(plan: dict) -> list:
+    if "remote_dates" in plan:
+        return plan["remote_dates"]
+    return [plan["remote"]] if plan.get("remote") else []
+
+
 def checkin_covers(plan: dict, day: str) -> bool:
-    return plan.get("remote") == day or bool(
+    return day in remote_days(plan) or bool(
         plan.get("start") and plan["start"] <= day <= plan["end"]
     )
 
@@ -1442,7 +1460,7 @@ def sync_checkin(plan: dict, from_parking=False) -> dict:
         day = parking_date()
         previous = m1_record(conn)
         if from_parking:
-            plan = dict(plan, remote=previous.get("remote"),
+            plan = dict(plan, remote=previous.get("remote"), remote_dates=remote_days(previous),
                         version=max(time.time_ns() // 1_000_000, previous.get("version", 0) + 1))
         elif previous.get("version", 0) >= plan["version"]:
             return {"ok": True, "changed": False, "current": previous}
@@ -1499,8 +1517,13 @@ def checkin_m1(plan: dict, req: Request, background: BackgroundTasks):
     try:
         if type(plan.get("remote_only", False)) is not bool:
             raise ValueError()
-        if set(plan) - {"remote_only"} != {"remote", "start", "end", "version"} or type(plan["version"]) is not int:
+        if set(plan) - {"remote_only", "remote_dates"} != {"remote", "start", "end", "version"} or type(plan["version"]) is not int:
             raise ValueError()
+        if "remote_dates" in plan:
+            days = plan["remote_dates"]
+            if not isinstance(days, list) or any(not isinstance(d, str) or date.fromisoformat(d).isoformat() != d for d in days):
+                raise ValueError()
+            plan["remote_dates"] = sorted(set(days))
         for key in ("remote", "start", "end"):
             if plan[key] is not None and date.fromisoformat(plan[key]).isoformat() != plan[key]:
                 raise ValueError()
