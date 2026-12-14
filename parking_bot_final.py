@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import hmac
+import time
 import json
 import re
 import sqlite3
@@ -768,6 +769,11 @@ def has_any_available_spot_for_user(user_id: str) -> bool:
 
 def away_text_for_user(user_id: str) -> Optional[str]:
     clear_expired_away_dates()
+    if user_id == RANDY_ID:
+        plan = read_m1()
+        if plan.get("end") and plan["end"] >= local_now().date().isoformat():
+            return f"Away dates set: {plan['start']} to {plan['end']} · Synced with Check In"
+        return None
 
     with closing(get_db()) as conn:
         row = conn.execute(
@@ -1133,6 +1139,9 @@ def open_away_modal_action(ack, body):
         send_dm(user_id, ":parking: Only Randy and Kylie can set away dates.")
         return
 
+    saved = read_m1() if user_id == RANDY_ID else {}
+    if not saved.get("end") or saved["end"] < local_now().date().isoformat():
+        saved = {}
     slack_app.client.views_open(
         trigger_id=body["trigger_id"],
         view={
@@ -1149,6 +1158,7 @@ def open_away_modal_action(ack, body):
                     "element": {
                         "type": "datepicker",
                         "action_id": "start_date",
+                        **({"initial_date": saved["start"]} if saved else {}),
                     },
                 },
                 {
@@ -1158,6 +1168,7 @@ def open_away_modal_action(ack, body):
                     "element": {
                         "type": "datepicker",
                         "action_id": "end_date",
+                        **({"initial_date": saved["end"]} if saved else {}),
                     },
                 },
             ],
@@ -1173,6 +1184,12 @@ def clear_away_dates_action(ack, body):
 
     if user_id not in MANAGEMENT_DEFAULTS:
         send_dm(user_id, ":parking: Only Randy and Kylie can use this button.")
+        return
+
+    if user_id == RANDY_ID:
+        sync_checkin({"start": None, "end": None}, from_parking=True)
+        publish_home_all_users()
+        update_parking_board()
         return
 
     clear_user_away(user_id)
@@ -1287,6 +1304,9 @@ def manage_t1_submit_view(ack, body, view):
 def away_dates_submit_view(ack, body, view):
     user_id = body["user"]["id"]
 
+    if user_id not in MANAGEMENT_DEFAULTS:
+        ack()
+        return
     values = view["state"]["values"]
     start_date = values["start_date_block"]["start_date"]["selected_date"]
     end_date = values["end_date_block"]["end_date"]["selected_date"]
@@ -1302,7 +1322,16 @@ def away_dates_submit_view(ack, body, view):
         )
         return
 
+    if user_id == RANDY_ID and end_date < local_now().date().isoformat():
+        ack({"response_action": "errors", "errors": {"end_date_block": "Choose today or later."}})
+        return
     ack()
+
+    if user_id == RANDY_ID:
+        sync_checkin({"start": start_date, "end": end_date}, from_parking=True)
+        publish_home_all_users()
+        update_parking_board()
+        return
 
     set_user_away(user_id, start_date, end_date)
 
@@ -1387,19 +1416,48 @@ def checkin_covers(plan: dict, day: str) -> bool:
     )
 
 
-def sync_checkin(plan: dict) -> dict:
-    # Check In owns only this overlay. Keep manual Parking away dates intact.
+def m1_record(conn):
+    row = conn.execute("SELECT value FROM app_meta WHERE key='checkin_m1'").fetchone()
+    current = json.loads(row["value"]) if row else {}
+    # Before two-way sync, Parking stored its own dates in management_away.
+    if "vacation_version" not in current:
+        old = conn.execute(
+            "SELECT start_date,end_date FROM management_away WHERE slack_user_id=? AND end_date>=?",
+            (RANDY_ID, local_now().date().isoformat()),
+        ).fetchone()
+        if old:
+            current.update(start=old["start_date"], end=old["end_date"])
+        current["vacation_version"] = current.get("version", 0)
+    return current
+
+
+def read_m1():
+    with closing(get_db()) as conn:
+        return m1_record(conn)
+
+
+def sync_checkin(plan: dict, from_parking=False) -> dict:
     with closing(get_db()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         day = parking_date()
-        row = conn.execute("SELECT value FROM app_meta WHERE key='checkin_m1'").fetchone()
-        previous = json.loads(row["value"]) if row else {}
-        if previous.get("version", 0) > plan["version"]:
-            return {"ok": False, "reason": "stale"}
-        manual = conn.execute(
-            "SELECT 1 FROM management_away WHERE slack_user_id=? AND start_date<=? AND end_date>=?",
-            (RANDY_ID, day, day),
-        ).fetchone()
+        previous = m1_record(conn)
+        if from_parking:
+            plan = dict(plan, remote=previous.get("remote"),
+                        version=max(time.time_ns() // 1_000_000, previous.get("version", 0) + 1))
+        elif previous.get("version", 0) >= plan["version"]:
+            return {"ok": True, "changed": False, "current": previous}
+        if plan.pop("remote_only", False):
+            plan.update(start=previous.get("start"), end=previous.get("end"),
+                        vacation_version=previous.get("vacation_version", 0))
+        else:
+            plan["vacation_version"] = plan["version"]
+        if plan.get("start"):
+            conn.execute(
+                """INSERT INTO management_away(slack_user_id,start_date,end_date) VALUES(?,?,?)
+                   ON CONFLICT(slack_user_id) DO UPDATE SET start_date=excluded.start_date,
+                   end_date=excluded.end_date""", (RANDY_ID, plan["start"], plan["end"]))
+        else:
+            conn.execute("DELETE FROM management_away WHERE slack_user_id=?", (RANDY_ID,))
         changed = False
         now = local_now()
         if checkin_covers(plan, day):
@@ -1409,7 +1467,7 @@ def sync_checkin(plan: dict) -> dict:
                    AND held_for_user_id IS NULL AND held_for_group IS NULL""",
                 (now.isoformat(), M1, RANDY_ID),
             ).rowcount > 0
-        elif checkin_covers(previous, day) and not manual and (
+        elif checkin_covers(previous, day) and (
             now.weekday() < 4 or (now.weekday() == 4 and now.hour < 17)
             or (now.weekday() == 6 and now.hour >= 17)
         ):
@@ -1426,7 +1484,7 @@ def sync_checkin(plan: dict) -> dict:
         )
         spot = conn.execute("SELECT state FROM reservations WHERE spot_id=?", (M1,)).fetchone()
         conn.commit()
-    return {"ok": True, "changed": changed, "day": day, "state": spot["state"]}
+    return {"ok": True, "changed": changed, "current": plan, "day": day, "state": spot["state"]}
 
 
 @api.post("/check-in/m1")
@@ -1434,10 +1492,14 @@ def checkin_m1(plan: dict, req: Request, background: BackgroundTasks):
     secret = os.environ.get("CHECKIN_PARKING_KEY")
     if not secret or not hmac.compare_digest(req.headers.get("authorization", "").encode(), ("Bearer " + secret).encode()):
         raise HTTPException(status_code=403)
+    if plan == {"read": True}:
+        return {"ok": True, "current": read_m1()}
     if plan == {"probe": True}:
         return {"ok": True}
     try:
-        if set(plan) != {"remote", "start", "end", "version"} or type(plan["version"]) is not int:
+        if type(plan.get("remote_only", False)) is not bool:
+            raise ValueError()
+        if set(plan) - {"remote_only"} != {"remote", "start", "end", "version"} or type(plan["version"]) is not int:
             raise ValueError()
         for key in ("remote", "start", "end"):
             if plan[key] is not None and date.fromisoformat(plan[key]).isoformat() != plan[key]:
@@ -1450,6 +1512,8 @@ def checkin_m1(plan: dict, req: Request, background: BackgroundTasks):
     if result.get("changed"):
         background.add_task(update_parking_board)
         background.add_task(publish_home_all_users)
+    else:
+        background.add_task(publish_home, RANDY_ID)
     return result
 
 
