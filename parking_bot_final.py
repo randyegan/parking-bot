@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hmac
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from typing import Optional, List
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
 from fastapi.responses import PlainTextResponse
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
@@ -1010,7 +1011,7 @@ def reset_for_5pm() -> None:
         set_spot_state(T1, "held_group", held_for_group=CINOVA_GROUP_KEY)
         return
 
-    if user_is_away(RANDY_ID):
+    if user_is_away(RANDY_ID) or checkin_covers(json.loads(get_app_meta("checkin_m1", "{}")), parking_date()):
         set_spot_state(M1, "open")
     else:
         set_spot_state(M1, "reserved", reserved_for_user_id=RANDY_ID)
@@ -1380,6 +1381,78 @@ api = FastAPI(title="Parking Bot", lifespan=lifespan)
 # -----------------------------
 # Routes
 # -----------------------------
+def checkin_covers(plan: dict, day: str) -> bool:
+    return plan.get("remote") == day or bool(
+        plan.get("start") and plan["start"] <= day <= plan["end"]
+    )
+
+
+def sync_checkin(plan: dict) -> dict:
+    # Check In owns only this overlay. Keep manual Parking away dates intact.
+    with closing(get_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        day = parking_date()
+        row = conn.execute("SELECT value FROM app_meta WHERE key='checkin_m1'").fetchone()
+        previous = json.loads(row["value"]) if row else {}
+        if previous.get("version", 0) > plan["version"]:
+            return {"ok": False, "reason": "stale"}
+        manual = conn.execute(
+            "SELECT 1 FROM management_away WHERE slack_user_id=? AND start_date<=? AND end_date>=?",
+            (RANDY_ID, day, day),
+        ).fetchone()
+        changed = False
+        now = local_now()
+        if checkin_covers(plan, day):
+            changed = conn.execute(
+                """UPDATE reservations SET state='open', reserved_for_user_id=NULL, updated_at=?
+                   WHERE spot_id=? AND state='reserved' AND reserved_for_user_id=?
+                   AND held_for_user_id IS NULL AND held_for_group IS NULL""",
+                (now.isoformat(), M1, RANDY_ID),
+            ).rowcount > 0
+        elif checkin_covers(previous, day) and not manual and (
+            now.weekday() < 4 or (now.weekday() == 4 and now.hour < 17)
+            or (now.weekday() == 6 and now.hour >= 17)
+        ):
+            changed = conn.execute(
+                """UPDATE reservations SET state='reserved', reserved_for_user_id=?, updated_at=?
+                   WHERE spot_id=? AND state='open' AND reserved_for_user_id IS NULL
+                   AND held_for_user_id IS NULL AND held_for_group IS NULL""",
+                (RANDY_ID, now.isoformat(), M1),
+            ).rowcount > 0
+        conn.execute(
+            """INSERT INTO app_meta(key,value) VALUES('checkin_m1',?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (json.dumps(plan),),
+        )
+        spot = conn.execute("SELECT state FROM reservations WHERE spot_id=?", (M1,)).fetchone()
+        conn.commit()
+    return {"ok": True, "changed": changed, "day": day, "state": spot["state"]}
+
+
+@api.post("/check-in/m1")
+def checkin_m1(plan: dict, req: Request, background: BackgroundTasks):
+    secret = os.environ.get("CHECKIN_PARKING_KEY")
+    if not secret or not hmac.compare_digest(req.headers.get("authorization", "").encode(), ("Bearer " + secret).encode()):
+        raise HTTPException(status_code=403)
+    if plan == {"probe": True}:
+        return {"ok": True}
+    try:
+        if set(plan) != {"remote", "start", "end", "version"} or type(plan["version"]) is not int:
+            raise ValueError()
+        for key in ("remote", "start", "end"):
+            if plan[key] is not None and date.fromisoformat(plan[key]).isoformat() != plan[key]:
+                raise ValueError()
+        if bool(plan["start"]) != bool(plan["end"]) or (plan["start"] and plan["start"] > plan["end"]):
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400)
+    result = sync_checkin(plan)
+    if result.get("changed"):
+        background.add_task(update_parking_board)
+        background.add_task(publish_home_all_users)
+    return result
+
+
 @api.get("/")
 def root():
     return {"status": "Parking bot is running"}
